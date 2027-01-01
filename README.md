@@ -29,7 +29,7 @@
 ## 安装方式（二选一）
 
 ### 方式 A：下载 Release 里的 USB 烧录工具包（本地测试最快）
-下载 Pre-release 附件 **`XiaoQi-SDGOODS-v0.1.0-USB烧录与字库包.zip`** 并完整解压：
+到 [Releases 页面](https://github.com/yxylog/HangQing-EBadge/releases/tag/v0.1.0-preview.1) 下载 Pre-release 附件 **`XiaoQi-EBadge-v0.1.0-USB-Flasher-Font-Pack.zip`**（中文标签：USB烧录与外置字库一键工具包）并完整解压：
 - Windows 双击 `①一键烧录并截图.bat`；macOS/Linux 运行 `python3 一键烧录并截图.py`。
 - 它会烧入官方预编译 `bootloader.bin`（`0x0`）、官方分区表（`0x8000`）和本应用（`0x10000`），并清除对应单应用分区表的 `otadata`（`0xFF1000`）让设备从 `factory` 直启。
 - **绝不执行全片擦除**：NVS（Wi‑Fi/设置）和 `appdata`（外置字库）分区都保留。
