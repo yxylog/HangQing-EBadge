@@ -1,0 +1,6 @@
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+where python >nul 2>nul || (echo 请先安装 Python 3 并勾选 Add to PATH & pause & exit /b 1)
+python "一键烧录并截图.py" %*
+pause

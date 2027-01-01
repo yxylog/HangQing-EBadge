@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""谷仓次元屏 USB 烧录小七看盘助手 + 串口日志 + 一键截屏（不擦 NVS / 不擦 appdata）。"""
+import argparse
+import datetime
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+BASE = Path(__file__).resolve().parent
+
+
+def ensure_modules():
+    missing = []
+    for mod in ('serial', 'esptool', 'PIL'):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    if not missing:
+        return
+    pkgs = []
+    if 'serial' in missing: pkgs.append('pyserial')
+    if 'esptool' in missing: pkgs.append('esptool')
+    if 'PIL' in missing: pkgs.append('pillow')
+    print('缺少 Python 依赖：' + ', '.join(pkgs) + '，正在自动安装…')
+    for index in ('https://pypi.tuna.tsinghua.edu.cn/simple', None):
+        cmd = [sys.executable, '-m', 'pip', 'install', '-U'] + pkgs
+        if index:
+            cmd += ['-i', index]
+        if subprocess.run(cmd).returncode == 0:
+            break
+    else:
+        raise SystemExit('依赖自动安装失败，请手动执行：python -m pip install esptool pyserial pillow')
+
+
+def pick_port(explicit):
+    if explicit:
+        return explicit
+    import serial.tools.list_ports as lp
+    ports = list(lp.comports())
+    if not ports:
+        raise SystemExit('未检测到串口。请用带数据功能的 Type-C 线连接徽章，并关闭占用串口的网页/串口工具。')
+    hints = ('USB', 'JTAG', 'CP210', 'CH340', 'wch', 'Silicon', 'Serial')
+    preferred = [p for p in ports if any(h.lower() in ((p.description or '') + (p.hwid or '')).lower() for h in hints)]
+    chosen = (preferred or ports)[0]
+    print(f'自动选择串口：{chosen.device}（{chosen.description}）')
+    if len(ports) > 1 and sys.stdin.isatty():
+        ans = input('若不是这个串口请输入设备名，否则直接回车：').strip()
+        if ans:
+            return ans
+    return chosen.device
+
+
+def run_esptool(port, baud, extra, after='hard_reset'):
+    cmd = [sys.executable, '-m', 'esptool', '--chip', 'esp32s3', '-p', port,
+           '-b', str(baud), '--after', after] + extra
+    print('执行：' + ' '.join(cmd))
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        raise SystemExit(f'esptool 失败（退出码 {r.returncode}）。若卡在 Connecting，请关闭其他串口工具后重试；不要整片 erase_flash。')
+
+
+def monitor_serial(port, seconds, log_path):
+    import serial
+    print(f'采集 {seconds} 秒串口启动日志 → {log_path.name}')
+    buf = bytearray()
+    end = time.time() + seconds
+    s = serial.Serial(port, 115200, timeout=0.25)
+    try:
+        while time.time() < end:
+            chunk = s.read(4096)
+            if chunk:
+                buf.extend(chunk)
+    finally:
+        s.close()
+    log_path.write_bytes(bytes(buf))
+    text = bytes(buf).decode('utf-8', errors='replace')
+    interesting = [l for l in text.splitlines() if any(k in l for k in
+                   ('xq-', 'stock', 'Guru', 'abort', 'brownout', 'DMA', 'largest_free', 'panic'))]
+    if interesting:
+        print('关键日志摘要：')
+        for l in interesting[-25:]:
+            print('  ' + l[:180])
+    else:
+        print('（前段启动日志可能已打印完；后面截图阶段可再观察日志。）')
+    for bad in ('Guru Meditation', 'panic', 'Brownout', 'rst:0x'):
+        if bad in text and bad == 'Guru Meditation':
+            print('⚠ 日志中出现 Guru Meditation 崩溃，请把串口日志文件发回排查！')
+    return text
+
+
+def take_shot(port, out_png):
+    script = BASE / 'tools' / 'screenshot_recv.py'
+    print(f'触发截屏 → {out_png.name}')
+    cmd = [sys.executable, str(script), '-p', port, '-t', '-o', str(out_png), '--timeout', '90']
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        print('⚠ 本次截屏未成功。请确认固件在亮屏页面、串口未被占用，再试一次。')
+    return r.returncode == 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description='USB 烧录谷仓版小七看盘助手并抓真机截图')
+    ap.add_argument('--port', help='串口名，如 COM5 或 /dev/cu.usbmodemXXXX')
+    ap.add_argument('--baud', type=int, default=460800, help='烧录波特率，默认 460800（失败可改 115200）')
+    ap.add_argument('--app-only', action='store_true', help='只更新 0x10000 应用（限已完成首次完整烧录的单应用布局）')
+    ap.add_argument('--no-flash', action='store_true', help='不烧录，只抓日志和截图')
+    ap.add_argument('--log-seconds', type=int, default=12)
+    args = ap.parse_args()
+
+    ensure_modules()
+    port = pick_port(args.port)
+    out_dir = BASE / ('capture_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not args.no_flash:
+        app = BASE / 'firmware' / 'XIAOQISTOCK_app.bin'
+        print('说明：本工具绝不会擦除整个 Flash（NVS 与 appdata 字库分区均保留）。')
+        if args.app_only:
+            print('模式：仅更新 0x10000 应用镜像…')
+            run_esptool(port, args.baud, ['write_flash', '0x10000', str(app)])
+        else:
+            print('模式：首次 USB 单应用测试烧录（会临时把 factory 里的启动器换成小七看盘；保留谷仓控制中心）。')
+            print('若要恢复原厂多应用 Launcher，请随后用谷仓官方恢复包恢复。')
+            if sys.stdin.isatty():
+                ok = input('确认开始烧录请输入 Y 后回车（直接回车取消）：').strip().lower()
+                if ok != 'y':
+                    print('已取消。')
+                    return
+            boot = BASE / 'firmware' / 'bootloader.bin'
+            pt = BASE / 'firmware' / 'partition-table.bin'
+            # 1) 先清平台单应用分区表对应的 otadata（不让旧启动槽指向旧 app），期间不重启
+            run_esptool(port, args.baud, ['erase_region', '0xFF1000', '0x2000'], after='no_reset')
+            # 2) 烧入官方预编译引导层 + 分区表 + 本应用，完成后硬复位
+            run_esptool(port, args.baud, ['write_flash', '0x0', str(boot), '0x8000', str(pt), '0x10000', str(app)])
+            print('✓ 烧录完成，设备已重启。')
+
+    time.sleep(2)
+    monitor_serial(port, args.log_seconds, out_dir / 'boot_serial.log')
+
+    if not sys.stdin.isatty():
+        print('非交互环境：只完成一次截屏。')
+        take_shot(port, out_dir / 'shot_01.png')
+    else:
+        n = 0
+        print('\n接下来：在圆屏上手动切换到想验收的画面（自选 / 详情K线 / 日线 / 三股K线 / 设置等）。')
+        while True:
+            try:
+                s = input('按【回车】抓一张当前屏幕截图（输入 1 同时重采 5 秒日志，输入 q 退出）：').strip().lower()
+            except EOFError:
+                break
+            if s == 'q':
+                break
+            n += 1
+            if s == '1':
+                monitor_serial(port, 5, out_dir / f'serial_{n:02d}.log')
+            take_shot(port, out_dir / f'shot_{n:02d}.png')
+
+    print(f'全部产物保存在：{out_dir}')
+    print('建议把该目录里的 PNG 截图和 boot_serial.log 发回给 AI 做视觉与日志验收。')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""通过局域网/设备热点 HTTP 把外置中文字库上传到谷仓徽章 appdata（纯标准库）。"""
+import argparse
+import http.client
+import json
+from pathlib import Path
+import sys
+import time
+
+BASE = Path(__file__).resolve().parent
+
+
+def request(host, port, method, path, key=None, body=None, timeout=30):
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    headers = {}
+    if key:
+        headers['X-Setup-Key'] = key
+    if body is not None:
+        headers['Content-Type'] = 'application/octet-stream'
+        headers['Content-Length'] = str(len(body))
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, data
+    finally:
+        conn.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description='上传小七看盘外置中文字库到设备')
+    ap.add_argument('--ip', help='设备 IP：连设备热点时默认 192.168.4.1；连同一 Wi-Fi 时填设备 IP')
+    ap.add_argument('--port', type=int, default=80)
+    ap.add_argument('--key', help='屏幕上显示的 8 位管理码')
+    ap.add_argument('--file', default=str(BASE / 'font' / 'stock_cjk_20.bin'))
+    args = ap.parse_args()
+
+    host = args.ip
+    if not host:
+        host = input('设备 IP（连设备热点直接回车用 192.168.4.1）：').strip() or '192.168.4.1'
+    key = (args.key or '').strip()
+    if not key:
+        key = input('请输入设备屏幕上的 8 位管理码：').strip()
+    if len(key) != 8 or not key.isdigit():
+        raise SystemExit('管理码必须是 8 位数字。')
+
+    fpath = Path(args.file)
+    if not fpath.is_file():
+        raise SystemExit(f'找不到字库文件：{fpath}')
+    fsize = fpath.stat().st_size
+    if fsize < 4096 or fsize > 12 * 1024 * 1024:
+        raise SystemExit(f'字库文件大小异常（{fsize} 字节），请使用随包附带的 stock_cjk_20.bin。')
+    # Cheap preflight with tiny response so wrong management key fails cleanly before 2.7MB upload.
+    st0, _ = request(host, args.port, 'GET', '/config', key=key, timeout=20)
+    if st0 == 403:
+        raise SystemExit('管理码错误（HTTP 403）：请核对屏幕上当前显示的 8 位码（设备重启后管理码会变）。')
+    if st0 != 200:
+        raise SystemExit(f'管理码预检未通过（HTTP {st0}），请确认访问的是设备 IP。')
+    data = fpath.read_bytes()
+    print(f'管理码预检通过，准备上传 {fpath.name}（{len(data)/1048576:.2f} MB）到 http://{host}:{args.port}/font …')
+
+    st, resp = request(host, args.port, 'POST', '/font', key=key, body=data, timeout=300)
+    if st == 403:
+        raise SystemExit('HTTP 403：管理码错误或设备已重启（重启会刷新管理码），请核对屏幕上的 8 位码后重试。')
+    if st != 200:
+        raise SystemExit(f'上传失败 HTTP {st}：{resp[:200]!r}')
+    print('上传接收完成，等待设备校验并在圆屏线程启用字体…')
+
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            st2, body2 = request(host, args.port, 'GET', '/font/status', timeout=10)
+            if st2 == 200:
+                j = json.loads(body2.decode('utf-8'))
+                if j.get('loaded') and int(j.get('bytes', 0)) == len(data):
+                    print('✓ 完整中文字库已成功启用并保存在设备 appdata 分区（后续升级固件不会丢）。')
+                    return 0
+        except Exception:
+            pass
+        time.sleep(1)
+    print('⚠ 文件已上传，但状态轮询未及时确认 loaded。请观察屏幕中文是否正常，或重启一次设备。')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main() or 0)
+    except (TimeoutError, OSError, http.client.HTTPException) as e:
+        print(f'网络错误：{e}')
+        print('排查：① 电脑是否与设备在同一网络（或电脑已连上 XiaoQi-xxxx 热点）；② 热点/防火墙是否拦截了电脑对 192.168.4.1 的访问；③ 若电脑连的是设备热点，部分系统会提示“无互联网连接”，请选择仍保持连接。')
+        sys.exit(1)
